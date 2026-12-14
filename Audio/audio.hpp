@@ -1,16 +1,17 @@
 #pragma once
 
 #include <QHash>
+#include <QList>
 #include <QObject>
 #include <QPointer>
 #include <QString>
 #include <QVariantList>
 #include <qqmlregistration.h>
-
 #include <spa/utils/hook.h>
 
 struct pw_context;
 struct pw_core;
+struct pw_device;
 struct pw_loop;
 struct pw_metadata;
 struct pw_node;
@@ -62,7 +63,8 @@ class PwNode : public QObject {
 
 public:
   PwNode(Pipewire *owner, uint32_t id, const QString &name,
-         const QString &description, const QString &nickname, bool sink);
+         const QString &description, const QString &nickname, bool sink,
+         uint32_t deviceId, int profileDevice);
   ~PwNode() override;
 
   int id() const { return static_cast<int>(m_id); }
@@ -78,6 +80,8 @@ public:
   void handleParam(const spa_pod *param);
   void pushVolume(qreal volume);
   void pushMuted(bool muted);
+  bool matchesRoute(uint32_t deviceId, int direction, int profileDevice) const;
+  void applyHwMute(bool muted);
 
 signals:
   void audioChanged();
@@ -94,14 +98,38 @@ private:
   QString m_description;
   QString m_nickname;
   bool m_sink;
+  uint32_t m_deviceId;
+  int m_profileDevice;
   int m_refs = 0;
   bool m_detached = false;
+  bool m_hasRoute = false;
+  bool m_hwMute = false;
   qreal m_pendingVolume = -1;
   int m_pendingMute = -1;
   QProcess *m_proc = nullptr;
   pw_node *m_proxy = nullptr;
   spa_hook m_listener{};
   PwNodeAudio *m_audio = nullptr;
+};
+
+class PwDevice {
+public:
+  PwDevice(Pipewire *owner, uint32_t id);
+  ~PwDevice();
+
+  void acquire();
+  void release();
+  void handleRoute(const spa_pod *param);
+
+private:
+  void bind();
+  void unbind();
+
+  Pipewire *m_owner;
+  uint32_t m_id;
+  int m_refs = 0;
+  pw_device *m_proxy = nullptr;
+  spa_hook m_listener{};
 };
 
 class PwObjectTracker : public QObject {
@@ -154,6 +182,12 @@ public:
   void handleGlobalRemove(uint32_t id);
   void handleMetadata(uint32_t subject, const char *key, const char *value);
   void handleLost();
+  void handleRoute(uint32_t deviceId, int direction, int profileDevice,
+                   bool muted);
+  void acquireDevice(uint32_t id);
+  void releaseDevice(uint32_t id);
+  void forgetRoutes(uint32_t deviceId);
+  void replayRoutes(PwNode *node);
 
 signals:
   void defaultAudioSinkChanged();
@@ -161,6 +195,13 @@ signals:
   void readyChanged();
 
 private:
+  struct RouteMute {
+    uint32_t deviceId;
+    int direction;
+    int profileDevice;
+    bool muted;
+  };
+
   bool connectCore();
   void disconnectCore();
   void dropMetadata();
@@ -178,6 +219,8 @@ private:
   spa_hook m_metadataListener{};
   QSocketNotifier *m_notifier = nullptr;
   QHash<uint32_t, PwNode *> m_nodes;
+  QHash<uint32_t, PwDevice *> m_devices;
+  QList<RouteMute> m_routes;
   QString m_sinkName;
   QString m_sourceName;
   QPointer<PwNode> m_sink;

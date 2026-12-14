@@ -6,14 +6,17 @@
 #include <QMetaObject>
 #include <QProcess>
 #include <QSocketNotifier>
-
+#include <pipewire/device.h>
 #include <pipewire/extensions/metadata.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/raw.h>
 #include <spa/param/param.h>
 #include <spa/param/props.h>
+#include <spa/param/route.h>
 #include <spa/pod/iter.h>
+#include <spa/utils/defs.h>
 #include <spa/utils/dict.h>
+#include <spa/utils/type.h>
 
 #include <cerrno>
 #include <cmath>
@@ -32,6 +35,22 @@ const pw_node_events *nodeEvents() {
     pw_node_events e{};
     e.version = PW_VERSION_NODE_EVENTS;
     e.param = onNodeParam;
+    return e;
+  }();
+  return &events;
+}
+
+void onDeviceParam(void *data, int, uint32_t id, uint32_t, uint32_t,
+                   const spa_pod *param) {
+  if (id == SPA_PARAM_Route)
+    static_cast<PwDevice *>(data)->handleRoute(param);
+}
+
+const pw_device_events *deviceEvents() {
+  static const pw_device_events events = [] {
+    pw_device_events e{};
+    e.version = PW_VERSION_DEVICE_EVENTS;
+    e.param = onDeviceParam;
     return e;
   }();
   return &events;
@@ -123,9 +142,11 @@ void PwNodeAudio::applyMuted(bool muted) {
 }
 
 PwNode::PwNode(Pipewire *owner, uint32_t id, const QString &name,
-               const QString &description, const QString &nickname, bool sink)
+               const QString &description, const QString &nickname, bool sink,
+               uint32_t deviceId, int profileDevice)
     : QObject(owner), m_owner(owner), m_id(id), m_name(name),
-      m_description(description), m_nickname(nickname), m_sink(sink) {}
+      m_description(description), m_nickname(nickname), m_sink(sink),
+      m_deviceId(deviceId), m_profileDevice(profileDevice) {}
 
 PwNode::~PwNode() { unbind(); }
 
@@ -155,6 +176,8 @@ void PwNode::bind() {
   pw_node_add_listener(m_proxy, &m_listener, nodeEvents(), this);
   uint32_t ids[] = {SPA_PARAM_Props};
   pw_node_subscribe_params(m_proxy, ids, 1);
+  m_owner->acquireDevice(m_deviceId);
+  m_owner->replayRoutes(this);
 }
 
 void PwNode::unbind() {
@@ -163,11 +186,26 @@ void PwNode::unbind() {
   spa_hook_remove(&m_listener);
   pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_proxy));
   m_proxy = nullptr;
+  m_hasRoute = false;
+  m_owner->releaseDevice(m_deviceId);
 }
 
 bool PwNode::writing() const {
   return (m_proc && m_proc->state() != QProcess::NotRunning) ||
          m_pendingVolume >= 0 || m_pendingMute >= 0;
+}
+
+bool PwNode::matchesRoute(uint32_t deviceId, int direction,
+                          int profileDevice) const {
+  return m_deviceId == deviceId && (m_sink ? 1 : 0) == direction &&
+         (m_profileDevice < 0 || m_profileDevice == profileDevice);
+}
+
+void PwNode::applyHwMute(bool muted) {
+  m_hasRoute = true;
+  m_hwMute = muted;
+  if (m_audio)
+    m_audio->applyMuted(muted);
 }
 
 void PwNode::handleParam(const spa_pod *param) {
@@ -201,6 +239,11 @@ void PwNode::handleParam(const spa_pod *param) {
         hasMute = true;
       }
     }
+  }
+
+  if (m_hasRoute) {
+    mute = m_hwMute;
+    hasMute = true;
   }
 
   if (!hasVolume && !hasMute)
@@ -255,6 +298,79 @@ void PwNode::flush() {
   m_proc->start(QStringLiteral("wpctl"), args);
 }
 
+PwDevice::PwDevice(Pipewire *owner, uint32_t id) : m_owner(owner), m_id(id) {}
+
+PwDevice::~PwDevice() { unbind(); }
+
+void PwDevice::acquire() {
+  if (m_refs++ == 0)
+    bind();
+}
+
+void PwDevice::release() {
+  if (m_refs > 0 && --m_refs == 0)
+    unbind();
+}
+
+void PwDevice::bind() {
+  if (m_proxy || !m_owner->registry())
+    return;
+  auto *proxy = static_cast<pw_device *>(
+      pw_registry_bind(m_owner->registry(), m_id, PW_TYPE_INTERFACE_Device,
+                       PW_VERSION_DEVICE, 0));
+  if (!proxy)
+    return;
+  m_proxy = proxy;
+  pw_device_add_listener(m_proxy, &m_listener, deviceEvents(), this);
+  uint32_t ids[] = {SPA_PARAM_Route};
+  pw_device_subscribe_params(m_proxy, ids, 1);
+}
+
+void PwDevice::unbind() {
+  if (!m_proxy)
+    return;
+  spa_hook_remove(&m_listener);
+  pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_proxy));
+  m_proxy = nullptr;
+  m_owner->forgetRoutes(m_id);
+}
+
+void PwDevice::handleRoute(const spa_pod *param) {
+  if (!param || !spa_pod_is_object_type(param, SPA_TYPE_OBJECT_ParamRoute))
+    return;
+
+  const auto *obj = reinterpret_cast<const spa_pod_object *>(param);
+  const spa_pod_prop *prop = nullptr;
+  uint32_t direction = SPA_ID_INVALID;
+  int32_t device = -1;
+  bool hasMute = false;
+  bool mute = false;
+
+  SPA_POD_OBJECT_FOREACH(obj, prop) {
+    if (prop->key == SPA_PARAM_ROUTE_direction) {
+      spa_pod_get_id(&prop->value, &direction);
+    } else if (prop->key == SPA_PARAM_ROUTE_device) {
+      spa_pod_get_int(&prop->value, &device);
+    } else if (prop->key == SPA_PARAM_ROUTE_props &&
+               spa_pod_is_object_type(&prop->value, SPA_TYPE_OBJECT_Props)) {
+      const auto *inner =
+          reinterpret_cast<const spa_pod_object *>(&prop->value);
+      const spa_pod_prop *p = nullptr;
+      SPA_POD_OBJECT_FOREACH(inner, p) {
+        bool b = false;
+        if (p->key == SPA_PROP_mute && spa_pod_get_bool(&p->value, &b) == 0) {
+          mute = b;
+          hasMute = true;
+        }
+      }
+    }
+  }
+
+  if (direction > 1 || device < 0 || !hasMute)
+    return;
+  m_owner->handleRoute(m_id, static_cast<int>(direction), device, mute);
+}
+
 PwObjectTracker::PwObjectTracker(QObject *parent) : QObject(parent) {}
 
 PwObjectTracker::~PwObjectTracker() { releaseAll(); }
@@ -307,12 +423,10 @@ bool Pipewire::connectCore() {
     disconnectCore();
     return false;
   }
-
   pw_core_add_listener(m_core, &m_coreListener, coreEvents(), this);
   m_registry = pw_core_get_registry(m_core, PW_VERSION_REGISTRY, 0);
   pw_registry_add_listener(m_registry, &m_registryListener, registryEvents(),
                            this);
-
   pw_loop_enter(m_loop);
   m_notifier =
       new QSocketNotifier(pw_loop_get_fd(m_loop), QSocketNotifier::Read, this);
@@ -321,14 +435,12 @@ bool Pipewire::connectCore() {
       pw_loop_iterate(m_loop, 0);
   });
   pw_loop_iterate(m_loop, 0);
-
   emit readyChanged();
   return true;
 }
 
 void Pipewire::disconnectCore() {
   const bool wasReady = m_core != nullptr;
-
   delete m_notifier;
   m_notifier = nullptr;
 
@@ -338,12 +450,14 @@ void Pipewire::disconnectCore() {
     node->detach();
     node->deleteLater();
   }
+  qDeleteAll(m_devices);
+  m_devices.clear();
+  m_routes.clear();
   m_sinkName.clear();
   m_sourceName.clear();
   resolveDefaults();
 
   dropMetadata();
-
   if (m_registry) {
     spa_hook_remove(&m_registryListener);
     pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_registry));
@@ -364,7 +478,6 @@ void Pipewire::disconnectCore() {
     pw_loop_destroy(m_loop);
     m_loop = nullptr;
   }
-
   if (wasReady)
     emit readyChanged();
 }
@@ -376,6 +489,52 @@ void Pipewire::dropMetadata() {
   pw_proxy_destroy(reinterpret_cast<pw_proxy *>(m_metadata));
   m_metadata = nullptr;
   m_metadataId = UINT32_MAX;
+}
+
+void Pipewire::acquireDevice(uint32_t id) {
+  if (id == UINT32_MAX)
+    return;
+  PwDevice *&device = m_devices[id];
+  if (!device)
+    device = new PwDevice(this, id);
+  device->acquire();
+}
+
+void Pipewire::releaseDevice(uint32_t id) {
+  if (PwDevice *device = m_devices.value(id))
+    device->release();
+}
+
+void Pipewire::forgetRoutes(uint32_t deviceId) {
+  m_routes.removeIf(
+      [deviceId](const RouteMute &r) { return r.deviceId == deviceId; });
+}
+
+void Pipewire::replayRoutes(PwNode *node) {
+  for (const RouteMute &r : std::as_const(m_routes)) {
+    if (node->matchesRoute(r.deviceId, r.direction, r.profileDevice))
+      node->applyHwMute(r.muted);
+  }
+}
+
+void Pipewire::handleRoute(uint32_t deviceId, int direction, int profileDevice,
+                           bool muted) {
+  bool found = false;
+  for (RouteMute &r : m_routes) {
+    if (r.deviceId == deviceId && r.direction == direction &&
+        r.profileDevice == profileDevice) {
+      r.muted = muted;
+      found = true;
+      break;
+    }
+  }
+  if (!found)
+    m_routes.append({deviceId, direction, profileDevice, muted});
+
+  for (PwNode *node : std::as_const(m_nodes)) {
+    if (node->matchesRoute(deviceId, direction, profileDevice))
+      node->applyHwMute(muted);
+  }
 }
 
 void Pipewire::handleGlobal(uint32_t id, const char *type,
@@ -397,8 +556,17 @@ void Pipewire::handleGlobal(uint32_t id, const char *type,
     const QString name = str(PW_KEY_NODE_NAME);
     if (name.isEmpty())
       return;
-    auto *node = new PwNode(this, id, name, str(PW_KEY_NODE_DESCRIPTION),
-                            str(PW_KEY_NODE_NICK), sink);
+    bool deviceOk = false;
+    uint32_t deviceId = str(PW_KEY_DEVICE_ID).toUInt(&deviceOk);
+    if (!deviceOk)
+      deviceId = UINT32_MAX;
+    bool profileOk = false;
+    int profileDevice = str("card.profile.device").toInt(&profileOk);
+    if (!profileOk)
+      profileDevice = -1;
+    auto *node =
+        new PwNode(this, id, name, str(PW_KEY_NODE_DESCRIPTION),
+                   str(PW_KEY_NODE_NICK), sink, deviceId, profileDevice);
     m_nodes.insert(id, node);
     resolveDefaults();
     return;
@@ -461,7 +629,6 @@ void Pipewire::handleMetadata(uint32_t subject, const char *key,
       changed = true;
     }
   }
-
   if (changed)
     resolveDefaults();
 }
